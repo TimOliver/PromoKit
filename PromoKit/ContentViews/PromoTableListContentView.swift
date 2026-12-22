@@ -26,6 +26,11 @@ import UIKit
 /// and an optional image on the leading side.
 @objc(PMKPromoTableListContentView)
 final public class PromoTableListContentView: PromoContentView {
+    /// An optional status overlay on the leading thumbnail.
+    public enum Badge: String {
+        case live
+    }
+
     // MARK: - Public Properties
 
     /// A label that displays the title and subtitle text
@@ -37,8 +42,8 @@ final public class PromoTableListContentView: PromoContentView {
     /// An optional image displayed on the leading side of the view.
     public let imageView = UIImageView()
 
-    /// Spacing between the main text and footnote.
-    private let labelSpacing = 6.0
+    private var liveBadge: UIView?
+    private let labelSpacing = 2.0
 
     /// Built-in providers supply their normal card size so larger text can request more height.
     var preferredSize: CGSize?
@@ -88,6 +93,8 @@ final public class PromoTableListContentView: PromoContentView {
         footnoteLabel.frame = .zero
         footnoteLabel.isHidden = true
         imageView.image = nil
+        imageView.isHidden = true
+        setBadge(nil)
     }
 
     /// Configures the list content view with the provided text and image data
@@ -97,15 +104,53 @@ final public class PromoTableListContentView: PromoContentView {
     ///   - footnote: The text optionally shown below the title and detail text.
     ///   - image: The image optionally shown before the text.
     public func configure(title: String, detailText: String? = nil, footnote: String? = nil, image: UIImage? = nil) {
+        configure(title: title, detailText: detailText, footnote: footnote, image: image, badge: nil)
+    }
+
+    /// Configures a card with an optional thumbnail badge. The badge never changes the card's size.
+    public func configure(title: String, detailText: String? = nil, footnote: String? = nil,
+                          image: UIImage? = nil, badge: Badge?) {
         configuredTitle = title
-        configuredDetailText = detailText
+        configuredDetailText = detailText?.isEmpty == true ? nil : detailText
         footnoteLabel.text = footnote
         updateTextFonts()
 
         imageView.image = image
         imageView.isHidden = (image == nil)
+        setBadge(image == nil ? nil : badge)
 
         setNeedsLayout()
+    }
+
+    private func setBadge(_ badge: Badge?) {
+        guard badge == .live else {
+            liveBadge?.removeFromSuperview()
+            liveBadge = nil
+            label.accessibilityValue = nil
+            return
+        }
+        guard liveBadge == nil else { return }
+
+        let tag = UIView(frame: CGRect(x: 0, y: 0, width: 33, height: 16))
+        tag.backgroundColor = UIColor(red: 0.875, green: 0.045, blue: 0.12, alpha: 1)
+        tag.isUserInteractionEnabled = false
+        tag.layer.cornerCurve = imageView.layer.cornerCurve
+        tag.layer.shadowColor = UIColor.black.cgColor
+        tag.layer.shadowOffset = CGSize(width: 0, height: 0.5)
+        tag.layer.shadowOpacity = 0.24
+        tag.layer.shadowRadius = 1.25
+
+        let text = UILabel(frame: tag.bounds)
+        text.font = .systemFont(ofSize: 10, weight: .bold)
+        text.textColor = .white
+        text.textAlignment = .center
+        text.attributedText = NSAttributedString(string: "LIVE", attributes: [.kern: 0.22])
+        // Speak the status with the title instead of adding a separate VoiceOver stop.
+        text.isAccessibilityElement = false
+        label.accessibilityValue = NSLocalizedString("Live", comment: "Live broadcast on a promotional card")
+        tag.addSubview(text)
+        imageView.addSubview(tag)
+        liveBadge = tag
     }
 
     private func updateTextFonts() {
@@ -129,6 +174,10 @@ final public class PromoTableListContentView: PromoContentView {
             let detailFont = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
                 for: .systemFont(ofSize: 15.0, weight: .regular), compatibleWith: traitCollection)
             string.append(NSAttributedString(string: "\n"))
+            // Separate the heading and byline without adding space between wrapped lines.
+            let style = NSMutableParagraphStyle()
+            style.paragraphSpacing = 3
+            string.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: string.length))
             string.append(NSAttributedString(string: detailText,
                                              attributes: [.font: detailFont, .foregroundColor: detailColor]))
         }
@@ -165,6 +214,13 @@ extension PromoTableListContentView {
 
     private var isRightToLeft: Bool { effectiveUserInterfaceLayoutDirection == .rightToLeft }
 
+    // Applying alignment updates the attributed label's paragraph styles and can change wrapping.
+    // Resolve it before both the host's initial measurement and the final layout.
+    private func updateTextAlignment() {
+        label.textAlignment = isRightToLeft ? .right : .left
+        footnoteLabel.textAlignment = label.textAlignment
+    }
+
     private func imageSpacing(forWidth width: CGFloat) -> CGFloat {
         guard let promoView else { return 0 }
         var padding = promoView.contentPadding
@@ -177,6 +233,7 @@ extension PromoTableListContentView {
 
     public override func sizeThatFits(_ size: CGSize) -> CGSize {
         guard let preferredSize else { return super.sizeThatFits(size) }
+        updateTextAlignment()
         let width = max(0, min(preferredSize.width, size.width))
         let spacing = imageSpacing(forWidth: width)
         let thumbnail = thumbnailSize(fitting: CGSize(width: width, height: .greatestFiniteMagnitude), spacing: spacing)
@@ -193,9 +250,22 @@ extension PromoTableListContentView {
               imageSize.width > 0, imageSize.height > 0 else { return .zero }
         // Enlarging text should not also enlarge a small cached thumbnail.
         let height = max(0, min(size.height, preferredSize?.height ?? size.height))
-        let width = min(height, max(0, size.width - spacing) * 0.5)
+        // Fit landscape art to the row height while reserving at least half the row for text.
+        let width = max(0, size.width - spacing) * 0.5
         let scale = min(width / imageSize.width, height / imageSize.height)
         return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+    }
+
+    private func layoutBadge() {
+        guard let badge = liveBadge else { return }
+        let inset: CGFloat = 5
+        let available = imageView.bounds.insetBy(dx: inset, dy: inset)
+        let size = badge.bounds.size
+        badge.isHidden = available.width < size.width || available.height < size.height
+        guard !badge.isHidden else { return }
+        badge.frame.origin = CGPoint(x: isRightToLeft ? available.maxX - size.width : available.minX,
+                                     y: available.minY)
+        badge.layer.cornerRadius = min(size.height / 2, max(0, imageView.layer.cornerRadius - inset))
     }
 
     public override func layoutSubviews() {
@@ -217,9 +287,9 @@ extension PromoTableListContentView {
         } else {
             imageView.frame = .zero
         }
+        layoutBadge()
 
-        label.textAlignment = isRightToLeft ? .right : .left
-        footnoteLabel.textAlignment = label.textAlignment
+        updateTextAlignment()
         let textX = isRightToLeft ? 0 : leadingInset
         let textWidth = max(0, size.width - leadingInset)
         let hasFootnote = !(footnoteLabel.text?.isEmpty ?? true)

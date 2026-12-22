@@ -13,6 +13,7 @@ final class PromoViewResolutionTests: XCTestCase {
         promoView.delegate = delegate
 
         hostView.addSubview(promoView)
+        XCTAssertTrue(promoView.isLoading, "An attached empty slot should not wait for the fallback provider")
 
         // Wait for the resolution to actually settle, not just for the fetch to begin —
         // currentProvider is only assigned after the result handler runs.
@@ -356,6 +357,87 @@ extension PromoViewResolutionTests {
         XCTAssertEqual(delegate.fetchFailedCount, 1)
     }
 
+    func testReopenedEmptySlotShowsSpinnerBeforeTheFirstProviderAnswers() throws {
+        let host = UIView()
+        let view = PromoView(frame: CGRect(x: 0, y: 0, width: 336, height: 66))
+        view.animatesInitialLoadingState = false
+        host.addSubview(view)
+        let first = TestPromoProvider(result: .noContentAvailable)
+        let delegate = PromoViewDelegateSpy()
+        view.delegate = delegate
+        view.providers = [first]
+        wait(for: [delegate.resolveFailedExpectation], timeout: 1)
+        XCTAssertFalse(view.isLoading)
+
+        let fallback = ControlledResolutionProvider(needsReloadOnSizeChange: false)
+        let fetch = expectation(description: "Fallback starts")
+        fallback.onFetch = { fetch.fulfill() }
+        view.providers = [first, fallback]
+        let spinner = try XCTUnwrap(view.subviews.compactMap { $0 as? UIActivityIndicatorView }.first)
+        XCTAssertTrue(view.isLoading)
+        XCTAssertTrue(spinner.isAnimating)
+        XCTAssertFalse(spinner.isHidden)
+        XCTAssertEqual(spinner.alpha, 1)
+        XCTAssertEqual(spinner.transform, .identity)
+        wait(for: [fetch], timeout: 1)
+        XCTAssertTrue(view.isLoading)
+        try completeFetch(fallback, with: .contentAvailable)
+        wait(for: [delegate.updateExpectation], timeout: 1)
+        XCTAssertTrue(spinner.isHidden, "The spinner must be gone when content appears")
+        XCTAssertFalse(spinner.isAnimating)
+        XCTAssertFalse(view.isLoading)
+    }
+
+    func testRefreshThroughFallbackKeepsTheOldCardUntilReplacement() throws {
+        let host = UIView()
+        let view = PromoView(frame: host.bounds)
+        host.addSubview(view)
+        let original = TestPromoProvider(result: .contentAvailable)
+        let delegate = PromoViewDelegateSpy()
+        view.delegate = delegate
+        view.providers = [original]
+        wait(for: [delegate.updateExpectation], timeout: 1)
+        let content = try XCTUnwrap(view.contentView)
+        let replacement = ControlledResolutionProvider(needsReloadOnSizeChange: false)
+        let fetch = expectation(description: "Replacement starts")
+        replacement.onFetch = { fetch.fulfill() }
+        view.providers = [TestPromoProvider(result: .noContentAvailable), replacement, original]
+        wait(for: [fetch], timeout: 1)
+        XCTAssertTrue(view.contentView === content)
+        XCTAssertTrue(view.currentProvider === original)
+        XCTAssertFalse(view.isLoading)
+        XCTAssertFalse(view.subviews.contains { $0 is UIActivityIndicatorView && !$0.isHidden })
+
+        let resolved = expectation(description: "New card resolves")
+        delegate.onResolve = { _ in resolved.fulfill() }
+        try completeFetch(replacement, with: .contentAvailable)
+        wait(for: [resolved], timeout: 1)
+        XCTAssertTrue(view.currentProvider === replacement)
+        XCTAssertEqual(delegate.updateCount, 2)
+        XCTAssertFalse(view.isLoading)
+    }
+
+    func testWithdrawalDuringCrossfadeClearsTheOutgoingSnapshotBeforeShowingSpinner() {
+        // UIKit can return nil for an offscreen test card. Supply a real
+        // snapshot view without depending on a frame reaching the display.
+        final class Card: PromoContentView {
+            let snapshot = UIView()
+            override func snapshotView(afterScreenUpdates afterUpdates: Bool) -> UIView? { snapshot }
+        }
+        let host = UIView()
+        let view = PromoView(frame: CGRect(x: 0, y: 0, width: 336, height: 66))
+        host.addSubview(view)
+        let card = Card(promoView: view)
+        view.contentView = card
+        view.currentProvider = TestPromoProvider(result: .contentAvailable)
+        view.reloadContentView()
+        XCTAssertNotNil(card.snapshot.superview)
+        view.providers = [TestPromoProvider(result: .contentAvailable, completes: false)]
+        XCTAssertTrue(view.isLoading)
+        XCTAssertNil(view.contentView)
+        XCTAssertNil(card.snapshot.superview)
+    }
+
     func testFailedReloadPreservesAlreadyDisplayedContentAndStopsLoading() throws {
         let view = PromoView(frame: CGRect(x: 0, y: 0, width: 240, height: 80))
         let provider = ControlledResolutionProvider(needsReloadOnSizeChange: false)
@@ -374,7 +456,7 @@ extension PromoViewResolutionTests {
         view.reload()
         wait(for: [reloadFetch], timeout: 1.0)
         XCTAssertTrue(view.contentView === originalContent)
-        XCTAssertTrue(view.isLoading)
+        XCTAssertFalse(view.isLoading)
         delegate.onResolveFailure = {
             XCTAssertTrue(view.currentProvider === provider)
             XCTAssertTrue(view.contentView === originalContent,
@@ -604,7 +686,7 @@ extension PromoViewResolutionTests {
                         }
                     }
 
-                    XCTAssertTrue(view.isLoading, step)
+                    XCTAssertEqual(view.isLoading, view.contentView == nil, step)
                     let pendingState = resolutionStressState(view, delegate: delegate, providers: providers)
                     for _ in 0..<4 {
                         let old = retired[random.next(retired.count)]

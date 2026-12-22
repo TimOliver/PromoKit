@@ -44,6 +44,54 @@ final class PromoTableListContentViewTests: XCTestCase {
                              "Footnote should be measured when text is present")
     }
 
+    func testLiveCardCentresTheTextBlockAndFitsTheBadgeInsideTheThumbnail() throws {
+        let promo = PromoView(frame: CGRect(x: 0, y: 0, width: 336, height: 91))
+        let card = PromoTableListContentView(promoView: promo)
+        promo.contentView = card
+        card.preferredSize = CGSize(width: 450, height: 75)
+        let image = makePromoTestImage(size: CGSize(width: 400, height: 225), color: .blue)
+        card.configure(title: "Playing DOOM", detailText: "Join me on Twitch", footnote: "www.twitch.tv",
+                       image: image, badge: .live)
+        card.frame = promo.bounds.inset(by: promo.defaultContentPadding)
+        card.layoutIfNeeded()
+
+        let title = try XCTUnwrap(card.label.attributedText)
+        let style = try XCTUnwrap(title.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertEqual(style.paragraphSpacing, 3)
+        let text = card.label.frame
+        let url = card.footnoteLabel.frame
+        XCTAssertEqual(url.minY - text.maxY, 2, accuracy: 0.01)
+        XCTAssertEqual(text.union(url).midY, card.imageView.frame.midY, accuracy: 0.01)
+        XCTAssertEqual(url.minX, text.minX)
+
+        let badge = try XCTUnwrap(card.imageView.subviews.first)
+        let caption = try XCTUnwrap(badge.subviews.first as? UILabel)
+        XCTAssertEqual(caption.text, "LIVE")
+        XCTAssertFalse(caption.isAccessibilityElement)
+        XCTAssertEqual(card.label.accessibilityValue, "Live")
+        XCTAssertFalse(badge.isUserInteractionEnabled)
+        XCTAssertFalse(badge.isHidden)
+        XCTAssertEqual(badge.frame, CGRect(x: 5, y: 5, width: 33, height: 16))
+        XCTAssertEqual(badge.layer.cornerRadius + 5, card.imageView.layer.cornerRadius)
+        XCTAssertEqual(badge.layer.cornerCurve, card.imageView.layer.cornerCurve)
+
+        card.frame.size.width = 80
+        card.layoutIfNeeded()
+        XCTAssertTrue(badge.isHidden)
+        card.frame.size.width = 320
+        card.layoutIfNeeded()
+        XCTAssertFalse(badge.isHidden)
+        card.configure(title: "Replay", image: image)
+        XCTAssertNil(badge.superview)
+        XCTAssertNil(card.label.accessibilityValue)
+        card.configure(title: "No thumbnail", badge: .live)
+        XCTAssertTrue(card.imageView.subviews.isEmpty)
+        card.configure(title: "Next stream", image: image, badge: .live)
+        card.prepareForReuse()
+        XCTAssertTrue(card.imageView.subviews.isEmpty)
+        XCTAssertNil(card.label.accessibilityValue)
+    }
+
     func testTableListContentViewLayoutsAfterPromoViewIsReleased() {
         var contentView: PromoTableListContentView!
         weak var releasedPromoView: PromoView?
@@ -64,6 +112,35 @@ final class PromoTableListContentViewTests: XCTestCase {
 
         XCTAssertGreaterThan(contentView.imageView.frame.width, 0)
         XCTAssertGreaterThan(contentView.label.frame.width, 0)
+    }
+
+    func testWidescreenNoticeUsesPreferredHeightAndMeasuresTextBesideTheImage() {
+        let promo = PromoView(frame: CGRect(x: 0, y: 0, width: 336, height: 91))
+        promo.currentProvider = TestPromoProvider(result: .contentAvailable)
+        let content = PromoTableListContentView(promoView: promo)
+        promo.contentView = content
+        content.preferredSize = CGSize(width: 450, height: 75)
+        content.configure(title: "An announcement with a longer headline",
+                          detailText: "More details about this event appear on the next line.",
+                          footnote: "example.com",
+                          image: makePromoTestImage(size: CGSize(width: 400, height: 225), color: .blue))
+
+        for width: CGFloat in [320, 180, 450] {
+            let measured = content.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+            content.frame = CGRect(origin: .zero, size: measured)
+            content.layoutIfNeeded()
+
+            let image = content.imageView.frame
+            let text = content.label.frame
+            let expectedWidth = min(75 * 16.0 / 9.0, (width - 8) / 2)
+            XCTAssertEqual(image.width, expectedWidth, accuracy: 0.01)
+            XCTAssertEqual(image.height, expectedWidth * 9 / 16, accuracy: 0.01)
+            XCTAssertEqual(text.minX, expectedWidth + 8, accuracy: 0.01)
+            XCTAssertEqual(content.footnoteLabel.frame.minX, text.minX, accuracy: 0.01)
+            XCTAssertGreaterThanOrEqual(text.height, content.label.sizeThatFits(
+                CGSize(width: text.width, height: .greatestFiniteMagnitude)).height)
+            XCTAssertLessThanOrEqual(content.footnoteLabel.frame.maxY, measured.height)
+        }
     }
 
     func testLandscapeThumbnailPreservesAspectRatioAndLeavesRoomForText() {
@@ -315,7 +392,8 @@ extension PromoTableListContentViewTests {
         promo.contentView = content
         let padding = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 32)
         let image = makePromoTestImage(size: CGSize(width: 60, height: 60), color: .blue)
-        content.configure(title: "إعلان جديد", detailText: "اكتشف أحدث المزايا", footnote: "example.com", image: image)
+        content.configure(title: "إعلان جديد", detailText: "اكتشف أحدث المزايا", footnote: "example.com",
+                          image: image, badge: .live)
         var originalFrames: [CGRect]?
 
         for semantic in [UISemanticContentAttribute.forceLeftToRight, .forceRightToLeft, .forceLeftToRight] {
@@ -332,6 +410,8 @@ extension PromoTableListContentViewTests {
             XCTAssertEqual(content.footnoteLabel.textAlignment, content.label.textAlignment)
             XCTAssertEqual(content.footnoteLabel.frame.minX, content.label.frame.minX)
             XCTAssertEqual(content.footnoteLabel.frame.maxX, content.label.frame.maxX)
+            let badge = content.imageView.subviews.first?.frame ?? .zero
+            XCTAssertEqual(rtl ? content.imageView.bounds.maxX - badge.maxX : badge.minX, 5, accuracy: 0.01)
             if rtl {
                 XCTAssertEqual(content.imageView.frame.maxX, content.bounds.maxX, accuracy: 0.01)
                 XCTAssertEqual(content.imageView.frame.minX - content.label.frame.maxX, padding.right, accuracy: 0.01)

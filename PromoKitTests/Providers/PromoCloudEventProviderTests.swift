@@ -212,9 +212,12 @@ final class PromoCloudEventProviderTests: XCTestCase {
     func testCloudEventProviderPrefersSoonestValidExpiryAmongQueryRecords() {
         let dataSource = StubCloudEventDataSource()
         let expired = CKRecord(recordType: "PromoEvent")
+        expired["title"] = "Expired"
         expired["expirationDate"] = Date.distantPast as NSDate
         let nonExpiring = CKRecord(recordType: "PromoEvent")
+        nonExpiring["title"] = "Ongoing"
         let later = CKRecord(recordType: "PromoEvent")
+        later["title"] = "Later"
         later["expirationDate"] = Date().addingTimeInterval(7_200) as NSDate
         let sooner = CKRecord(recordType: "PromoEvent")
         sooner["title"] = "Current announcement"
@@ -232,6 +235,7 @@ final class PromoCloudEventProviderTests: XCTestCase {
     func testCloudEventProviderSelectsNonExpiringRecordWhenOthersHaveExpired() {
         let dataSource = StubCloudEventDataSource()
         let expired = CKRecord(recordType: "PromoEvent")
+        expired["title"] = "Expired"
         expired["type"] = "app-update"
         expired["expirationDate"] = Date.distantPast as NSDate
         let nonExpiring = CKRecord(recordType: "PromoEvent")
@@ -298,27 +302,343 @@ final class PromoCloudEventProviderTests: XCTestCase {
         XCTAssertNotNil(tableListContentView.imageView.image)
     }
 
-    func testCloudEventContentViewStaysEmptyWithoutTitle() {
-        let dataSource = StubCloudEventDataSource()
-        let record = CKRecord(recordType: "PromoEvent", recordID: CKRecord.ID(recordName: UUID().uuidString))
-        dataSource.queryRecords = [record]
-        dataSource.fetchRecord = record
+    func testLiveBadgeFollowsTheLatestRecordAndDoesNotChooseTheAudience() throws {
+        let source = StubCloudEventDataSource()
+        let query = CKRecord(recordType: "PromoEvent")
+        query["title"] = "Stream"
+        query["type"] = "ad"
+        query["badge"] = "live"
+        source.queryRecords = [query]
+        let full = CKRecord(recordType: "PromoEvent", recordID: query.recordID)
+        full["title"] = "Stream"
+        full["type"] = "ad"
+        source.fetchRecord = full
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        defer { removeCachedFile(for: query.recordID.recordName, provider: provider) }
+        let promo = PromoView(frame: CGRect(x: 0, y: 0, width: 320, height: 91))
+        provider.setAllowedEventTypes(["announcement"])
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: promo), .noContentAvailable)
+        provider.setAllowedEventTypes(["ad"])
 
-        let provider = PromoCloudEventProvider(recordType: "PromoEvent",
-                                               eventType: nil,
-                                               dataSource: dataSource)
-        let promoView = PromoView(frame: CGRect(x: 0, y: 0, width: 240, height: 80))
-
-        XCTAssertEqual(waitForFetch(provider: provider, promoView: promoView), .contentAvailable)
-
-        let contentView = provider.contentView(for: promoView)
-        guard let tableListContentView = contentView as? PromoTableListContentView else {
-            return XCTFail("Cloud events should render through PromoTableListContentView")
+        for value in ["live", "unsupported", nil] {
+            full["badge"] = value
+            full["thumbnail"] = CKAsset(fileURL: try temporaryPNGURL(color: .blue))
+            XCTAssertEqual(waitForFetch(provider: provider, promoView: promo), .contentAvailable)
+            let card = try XCTUnwrap(provider.contentView(for: promo) as? PromoTableListContentView)
+            XCTAssertNotNil(card.imageView.image)
+            XCTAssertEqual(card.imageView.subviews.isEmpty, value != "live")
+            XCTAssertEqual(provider.currentEventType, "ad")
         }
+        source.fetchRecord = nil
+        source.fetchError = CKError(.networkFailure)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: promo), .contentAvailable)
+        let cached = try XCTUnwrap(provider.contentView(for: promo) as? PromoTableListContentView)
+        XCTAssertNotNil(cached.imageView.image)
+        XCTAssertEqual(cached.label.accessibilityValue, "Live")
+    }
 
-        XCTAssertNil(tableListContentView.label.attributedText)
-        XCTAssertNil(tableListContentView.footnoteLabel.text)
-        XCTAssertTrue(tableListContentView.imageView.isHidden)
+    func testAllowedEventTypesAreOptInAndFilterCurrentAndScheduledNotices() {
+        let source = StubCloudEventDataSource()
+        func event(_ name: String?) -> CKRecord {
+            let record = CKRecord(recordType: "PromoEvent")
+            record["title"] = "Audience"
+            if let name { record["type"] = name as NSString }
+            return record
+        }
+        let untyped = event(nil), unknown = event("unknown"), wrongCase = event("NEWS")
+        let allowed = event("news"), scheduled = event("updates")
+        let start = Date().addingTimeInterval(300)
+        scheduled["startDate"] = start as NSDate
+        let earlier = event("unknown")
+        earlier["startDate"] = start.addingTimeInterval(-60) as NSDate
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let view = PromoView(frame: .zero)
+        source.queryRecords = [untyped]
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        provider.setAllowedEventTypes([])
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .noContentAvailable)
+        source.queryRecords = [untyped, unknown, wrongCase, earlier, scheduled]
+        provider.setAllowedEventTypes(["news", "updates"])
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .noContentAvailable)
+        XCTAssertEqual(provider.nextEligibleStartDate, start)
+        source.queryRecords.append(allowed)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        XCTAssertEqual(provider.currentRecordName, allowed.recordID.recordName)
+        XCTAssertEqual(provider.nextEligibleStartDate, start)
+        provider.setAllowedEventTypes(nil)
+        source.queryRecords = [unknown]
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        XCTAssertEqual(provider.currentRecordName, unknown.recordID.recordName)
+    }
+
+    func testFullFetchAudienceChangeFallsThroughToAllowedAlternative() {
+        let original = CKRecord(recordType: "PromoEvent")
+        original["title"] = "Original audience"
+        original["type"] = "news"
+        original["priority"] = NSNumber(value: 1)
+        let changed = CKRecord(recordType: "PromoEvent", recordID: original.recordID)
+        changed["title"] = "Now for someone else"
+        changed["type"] = "other"
+        let alternative = CKRecord(recordType: "PromoEvent")
+        alternative["title"] = "Available"
+        alternative["type"] = "news"
+        let source = StubCloudEventDataSource()
+        source.queryRecords = [original, alternative]
+        source.fetchResults = [original.recordID: .success(changed), alternative.recordID: .success(alternative)]
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        provider.setAllowedEventTypes(["news"])
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: PromoView(frame: .zero)), .contentAvailable)
+        XCTAssertEqual(provider.currentRecordName, alternative.recordID.recordName)
+        XCTAssertEqual(source.fetchCallCount, 2)
+    }
+
+    func testFutureNoticesOnlyScheduleTheEarliestOtherwiseEligibleStart() {
+        let now = Date()
+        func upcoming(_ seconds: TimeInterval) -> CKRecord {
+            let record = CKRecord(recordType: "PromoEvent")
+            record["title"] = "Scheduled"
+            record["type"] = "news"
+            record["startDate"] = now.addingTimeInterval(seconds) as NSDate
+            return record
+        }
+        let blank = upcoming(60), hidden = upcoming(70), other = upcoming(80)
+        blank["title"] = " "
+        other["type"] = "other"
+        let expired = upcoming(90), unavailable = upcoming(100)
+        expired["expirationDate"] = expired["startDate"]
+        unavailable["minVersion"] = "9999999"
+        let soon = upcoming(120), later = upcoming(180)
+        soon["localDuration"] = NSNumber(value: 1)
+        later["localDurationHours"] = NSNumber(value: 1)
+        let source = StubCloudEventDataSource()
+        source.queryRecords = [blank, hidden, other, expired, unavailable, soon, later]
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: "news", dataSource: source)
+        provider.setHiddenRecordNames([hidden.recordID.recordName])
+        let cache = PromoCache()
+        let legacyKey = provider.cacheKey(for: soon.recordID)
+        defer { cache.setDate(nil, forKey: legacyKey, fromObject: provider) }
+        let view = PromoView(frame: .zero)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .noContentAvailable)
+        XCTAssertEqual(source.fetchCallCount, 0)
+        XCTAssertEqual(provider.nextEligibleStartDate, now.addingTimeInterval(120))
+        XCTAssertNil(cache.date(forKey: legacyKey, fromObject: provider))
+        soon["startDate"] = now as NSDate
+        source.queryRecords = [soon]
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        XCTAssertNil(provider.nextEligibleStartDate)
+    }
+
+    func testFullFetchReschedulingWinnerAllowsCurrentAlternativeAndSchedulesRefresh() {
+        let proposed = CKRecord(recordType: "PromoEvent")
+        proposed["title"] = "Breaking news"
+        proposed["expirationDate"] = Date().addingTimeInterval(3_600) as NSDate
+        let delayed = CKRecord(recordType: "PromoEvent", recordID: proposed.recordID)
+        delayed["title"] = "Later"
+        let start = Date().addingTimeInterval(120)
+        delayed["startDate"] = start as NSDate
+        let current = CKRecord(recordType: "PromoEvent")
+        current["title"] = "Currently showing"
+        let source = StubCloudEventDataSource()
+        source.queryRecords = [current, proposed]
+        source.fetchResults = [proposed.recordID: .success(delayed), current.recordID: .success(current)]
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: PromoView(frame: .zero)), .contentAvailable)
+        XCTAssertEqual(provider.currentRecordName, current.recordID.recordName)
+        XCTAssertEqual(provider.nextEligibleStartDate, start)
+    }
+
+    func testPriorityOverridesExpiryAndChangesOnFullFetchCanChangeTheWinner() {
+        let high = CKRecord(recordType: "PromoEvent")
+        high["title"] = "Urgent"
+        high["priority"] = NSNumber(value: Int64.max)
+        let normal = CKRecord(recordType: "PromoEvent")
+        normal["title"] = "Ordinary"
+        normal["expirationDate"] = Date().addingTimeInterval(60) as NSDate
+        let demoted = CKRecord(recordType: "PromoEvent", recordID: high.recordID)
+        demoted["title"] = "Deprioritised"
+        demoted["priority"] = NSNumber(value: Int64.min)
+        demoted["expirationDate"] = Date().addingTimeInterval(30) as NSDate
+        XCTAssertTrue(PromoCloudEventProvider.isRecordPreferred(high, over: normal))
+        XCTAssertTrue(PromoCloudEventProvider.isRecordPreferred(normal, over: demoted))
+        let source = StubCloudEventDataSource()
+        source.queryRecords = [normal, high]
+        source.fetchResults = [high.recordID: .success(demoted), normal.recordID: .success(normal)]
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let view = PromoView(frame: .zero)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        XCTAssertEqual(source.fetchCallCount, 2)
+        XCTAssertEqual(provider.currentRecordName, normal.recordID.recordName)
+        source.fetchResults[normal.recordID] = .failure(NSError(domain: CKErrorDomain, code: CKError.unknownItem.rawValue))
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        XCTAssertEqual(provider.currentRecordName, high.recordID.recordName)
+    }
+
+    func testLocalDurationHoursStartsAtFirstDisplayAndSurvivesProviderRecreation() throws {
+        let selected = CKRecord(recordType: "PromoEvent")
+        selected["title"] = "Two hours from first display"
+        selected["localDurationHours"] = NSNumber(value: 2)
+        selected["localDuration"] = NSNumber(value: 1)
+        let other = CKRecord(recordType: "PromoEvent")
+        other["title"] = "Not selected"
+        other["localDurationHours"] = NSNumber(value: 1)
+        selected["priority"] = NSNumber(value: 1)
+        let source = StubCloudEventDataSource()
+        source.queryRecords = [selected, other]
+        source.fetchResults = [selected.recordID: .success(selected), other.recordID: .success(other)]
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let view = PromoView(frame: .zero)
+        let cache = PromoCache()
+        let oldKey = provider.cacheKey(for: selected.recordID)
+        let selectedKey = oldKey + ".firstDisplay"
+        let otherKey = provider.cacheKey(for: other.recordID) + ".firstDisplay"
+        cache.setDate(Date().addingTimeInterval(-7_200), forKey: oldKey, fromObject: provider)
+        defer { [oldKey, selectedKey, otherKey].forEach { cache.setDate(nil, forKey: $0, fromObject: provider) } }
+
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        XCTAssertEqual(provider.currentRecordName, selected.recordID.recordName)
+        XCTAssertNil(provider.currentRecordExpirationDate)
+        XCTAssertNil(cache.date(forKey: selectedKey, fromObject: provider))
+        _ = provider.contentView(for: view)
+        let firstDisplay = try XCTUnwrap(cache.date(forKey: selectedKey, fromObject: provider))
+        XCTAssertEqual(provider.currentRecordExpirationDate, firstDisplay.addingTimeInterval(7_200))
+        XCTAssertNil(cache.date(forKey: otherKey, fromObject: provider))
+        let next = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        XCTAssertEqual(waitForFetch(provider: next, promoView: view), .contentAvailable)
+        _ = next.contentView(for: view)
+        XCTAssertEqual(next.currentRecordExpirationDate, firstDisplay.addingTimeInterval(7_200))
+    }
+
+    func testFullFetchRechecksDisplayDurationAndSkipsExpiredLocalWindows() {
+        let original = CKRecord(recordType: "PromoEvent")
+        original["title"] = "Shortened on server"
+        original["localDurationHours"] = NSNumber(value: Int64.max)
+        let shortened = CKRecord(recordType: "PromoEvent", recordID: original.recordID)
+        shortened["title"] = "Too late"
+        shortened["localDurationHours"] = NSNumber(value: 1)
+        let source = StubCloudEventDataSource()
+        source.queryRecords = [original]
+        source.fetchRecord = shortened
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let cache = PromoCache()
+        let key = provider.cacheKey(for: original.recordID) + ".firstDisplay"
+        cache.setDate(Date().addingTimeInterval(-7_200), forKey: key, fromObject: provider)
+        defer { cache.setDate(nil, forKey: key, fromObject: provider) }
+        let view = PromoView(frame: .zero)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .noContentAvailable)
+        XCTAssertEqual(source.fetchCallCount, 1)
+        original["startDate"] = Date().addingTimeInterval(3_600) as NSDate
+        original["localDurationHours"] = NSNumber(value: 3)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .noContentAvailable)
+        XCTAssertNil(provider.nextEligibleStartDate)
+        XCTAssertEqual(source.fetchCallCount, 1)
+    }
+
+    func testMissingOrBlankTitlesLeaveTheSlotForTheNextProvider() {
+        let source = StubCloudEventDataSource()
+        let missing = CKRecord(recordType: "PromoEvent")
+        missing["subtitle"] = "A subtitle is not enough"
+        let blank = CKRecord(recordType: "PromoEvent")
+        blank["title"] = " \n\t "
+        source.queryRecords = [missing, blank]
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: PromoView(frame: .zero)), .noContentAvailable)
+        XCTAssertNil(provider.currentRecordName)
+        XCTAssertEqual(source.fetchCallCount, 0)
+    }
+
+    func testUntitledNoticeWithEarlierExpiryDoesNotDisplaceAnEligibleNotice() {
+        let source = StubCloudEventDataSource()
+        let preferred = CKRecord(recordType: "PromoEvent")
+        preferred["expirationDate"] = Date().addingTimeInterval(60) as NSDate
+        let eligible = CKRecord(recordType: "PromoEvent")
+        eligible["title"] = "Latest news"
+        source.queryRecords = [eligible, preferred]
+        source.fetchResults = [preferred.recordID: .success(preferred), eligible.recordID: .success(eligible)]
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let view = PromoView(frame: .zero)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        XCTAssertEqual(provider.currentRecordName, eligible.recordID.recordName)
+        XCTAssertEqual(source.fetchCallCount, 1)
+    }
+
+    func testDeletedAndWithdrawnWinnersYieldToTheNextNoticeBeforeFallingBack() throws {
+        let source = StubCloudEventDataSource()
+        let deleted = CKRecord(recordType: "PromoEvent")
+        deleted["title"] = "First"
+        deleted["expirationDate"] = Date().addingTimeInterval(60) as NSDate
+        let changed = CKRecord(recordType: "PromoEvent")
+        changed["title"] = "Second"
+        changed["expirationDate"] = Date().addingTimeInterval(120) as NSDate
+        let withdrawn = CKRecord(recordType: "PromoEvent", recordID: changed.recordID)
+        withdrawn["title"] = "  "
+        let eligible = CKRecord(recordType: "PromoEvent")
+        eligible["title"] = "Third"
+        let refreshed = CKRecord(recordType: "PromoEvent", recordID: eligible.recordID)
+        refreshed["title"] = "Updated notice"
+        source.queryRecords = [changed, eligible, deleted]
+        source.fetchResults = [deleted.recordID: .failure(NSError(domain: CKErrorDomain, code: CKError.unknownItem.rawValue)),
+                               changed.recordID: .success(withdrawn), eligible.recordID: .success(refreshed)]
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let view = PromoView(frame: .zero)
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        let content = try XCTUnwrap(provider.contentView(for: view) as? PromoTableListContentView)
+        XCTAssertEqual(content.label.attributedText?.string, "Updated notice")
+        XCTAssertEqual(provider.currentRecordName, eligible.recordID.recordName)
+        XCTAssertEqual(source.fetchCallCount, 3)
+    }
+
+    func testFullFetchShorteningLocalDurationCanExpireTheSelectedNotice() {
+        let source = StubCloudEventDataSource()
+        let original = CKRecord(recordType: "PromoEvent")
+        original["title"] = "Limited announcement"
+        original["localDuration"] = NSNumber(value: 24)
+        let shortened = CKRecord(recordType: "PromoEvent", recordID: original.recordID)
+        shortened["title"] = "Earlier deadline"
+        shortened["localDuration"] = NSNumber(value: 1)
+        source.queryRecords = [original]
+        source.fetchRecord = shortened
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let cache = PromoCache()
+        let key = provider.cacheKey(for: original.recordID)
+        cache.setDate(Date().addingTimeInterval(-7_200), forKey: key, fromObject: provider)
+        defer { cache.setDate(nil, forKey: key, fromObject: provider) }
+        XCTAssertEqual(waitForFetch(provider: provider, promoView: PromoView(frame: .zero)), .noContentAvailable)
+        XCTAssertNil(provider.currentRecordName)
+    }
+
+    func testExpirationFollowsTheDisplayedNoticeUntilTheNewOneIsShown() {
+        let source = StubCloudEventDataSource()
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let view = PromoView(frame: .zero)
+        let cache = PromoCache()
+        let firstAccess = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded())
+        let locallyLimited = CKRecord(recordType: "PromoEvent")
+        locallyLimited["title"] = "Until tomorrow"
+        locallyLimited["localDuration"] = NSNumber(value: 24)
+        locallyLimited["expirationDate"] = Date.distantFuture as NSDate
+        let key = provider.cacheKey(for: locallyLimited.recordID)
+        cache.setDate(firstAccess, forKey: key, fromObject: provider)
+        defer { cache.setDate(nil, forKey: key, fromObject: provider) }
+        let indefinite = CKRecord(recordType: "PromoEvent")
+        indefinite["title"] = "Ongoing"
+        let serverLimited = CKRecord(recordType: "PromoEvent")
+        serverLimited["title"] = "Until this evening"
+        serverLimited["localDuration"] = NSNumber(value: 24)
+        let deadline = firstAccess.addingTimeInterval(3_600)
+        serverLimited["expirationDate"] = deadline as NSDate
+        defer { cache.setDate(nil, forKey: provider.cacheKey(for: serverLimited.recordID), fromObject: provider) }
+        let cases: [(CKRecord, Date?)] = [(indefinite, nil), (locallyLimited, firstAccess.addingTimeInterval(86_400)),
+                                          (serverLimited, deadline), (indefinite, nil)]
+        var previous: Date?
+        for (notice, expires) in cases {
+            source.queryRecords = [notice]
+            source.fetchRecord = notice
+            XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+            XCTAssertEqual(provider.currentRecordExpirationDate, previous)
+            _ = provider.contentView(for: view)
+            XCTAssertEqual(provider.currentRecordExpirationDate, expires)
+            previous = expires
+        }
     }
 
     func testCloudEventProviderUsesQueriedRecordWhenFullFetchFails() {
@@ -488,6 +808,58 @@ final class PromoCloudEventProviderTests: XCTestCase {
 }
 
 extension PromoCloudEventProviderTests {
+    func testCorruptThumbnailKeepsLastGoodReplacementAcrossFetchFailureUntilExplicitRemoval() throws {
+        let query = CKRecord(recordType: "PromoEvent")
+        query["title"] = "Announcement"
+        let full = CKRecord(recordType: "PromoEvent", recordID: query.recordID)
+        full["title"] = "Announcement"
+        let source = StubCloudEventDataSource()
+        source.queryRecords = [query] // The lightweight query never requests the asset.
+        source.fetchRecord = full
+        let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        let view = PromoView(frame: CGRect(x: 0, y: 0, width: 240, height: 80))
+        let cacheURL = PromoCache().fileURL(forKey: provider.cacheKey(for: query.recordID), fromObject: provider)
+        let first = try temporaryPNGURL(color: .orange)
+        let second = try temporaryPNGURL(color: .blue)
+        let damaged = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            for file in [first, second, damaged, cacheURL] { try? FileManager.default.removeItem(at: file) }
+        }
+        let firstImage = try XCTUnwrap(UIImage(contentsOfFile: first.path)?.pngData())
+        let secondImage = try XCTUnwrap(UIImage(contentsOfFile: second.path)?.pngData())
+        let secondBytes = try Data(contentsOf: second)
+        func load(_ provider: PromoCloudEventProvider) throws -> PromoTableListContentView {
+            XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+            return try XCTUnwrap(provider.contentView(for: view) as? PromoTableListContentView)
+        }
+
+        full["thumbnail"] = CKAsset(fileURL: first)
+        XCTAssertEqual(try load(provider).imageView.image?.pngData(), firstImage)
+        full["thumbnail"] = CKAsset(fileURL: second)
+        XCTAssertEqual(try load(provider).imageView.image?.pngData(), secondImage)
+
+        // A readable file can still be empty, unrelated data, or a PNG header with no pixels.
+        for bytes in [Data(), Data("not an image".utf8), Data(secondBytes.prefix(33))] {
+            try bytes.write(to: damaged)
+            full["thumbnail"] = CKAsset(fileURL: damaged)
+            XCTAssertEqual(try load(provider).imageView.image?.pngData(), secondImage)
+            XCTAssertEqual(try Data(contentsOf: cacheURL), secondBytes)
+        }
+
+        source.fetchRecord = nil
+        source.fetchError = NSError(domain: CKErrorDomain, code: CKError.networkFailure.rawValue)
+        let recreated = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
+        XCTAssertEqual(try load(recreated).imageView.image?.pngData(), secondImage)
+
+        full["thumbnail"] = nil
+        source.fetchRecord = full
+        source.fetchError = nil
+        let removed = try load(recreated)
+        XCTAssertNil(removed.imageView.image)
+        XCTAssertTrue(removed.imageView.isHidden)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path))
+    }
+
     func testFailedThumbnailReplacementKeepsLastGoodImageUntilExplicitRemoval() throws {
         let record = CKRecord(recordType: "PromoEvent")
         record["title"] = "Announcement"
@@ -584,14 +956,18 @@ extension PromoCloudEventProviderTests {
         let source = StubCloudEventDataSource()
         let first = CKRecord(recordType: "PromoEvent", recordID: CKRecord.ID(recordName: "displayed-notice"))
         first["title"] = "Displayed notice"
+        first["type"] = "announcement"
         source.queryRecords = [first]
         source.fetchRecord = first
         let provider = PromoCloudEventProvider(recordType: "PromoEvent", eventType: nil, dataSource: source)
         let view = PromoView(frame: CGRect(x: 0, y: 0, width: 240, height: 80))
+        XCTAssertNil(provider.currentEventType)
         XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
+        XCTAssertEqual(provider.currentEventType, "announcement")
         _ = provider.contentView(for: view)
         let next = CKRecord(recordType: "PromoEvent", recordID: CKRecord.ID(recordName: "replacement-notice"))
         next["title"] = "Replacement"
+        next["type"] = "commercial"
         source.queryRecords = [next]
         source.fetchRecord = next
         let resolved = expectation(description: "Replacement resolves")
@@ -600,10 +976,13 @@ extension PromoCloudEventProviderTests {
             resolved.fulfill()
         }
         XCTAssertEqual(provider.currentRecordName, "displayed-notice")
+        XCTAssertEqual(provider.currentEventType, "announcement")
         wait(for: [resolved], timeout: 1)
         XCTAssertEqual(provider.currentRecordName, "displayed-notice", "Resolution alone has not replaced the visible content")
+        XCTAssertEqual(provider.currentEventType, "announcement")
         _ = provider.contentView(for: view)
         XCTAssertEqual(provider.currentRecordName, "replacement-notice")
+        XCTAssertEqual(provider.currentEventType, "commercial")
     }
 }
 
@@ -759,6 +1138,9 @@ extension PromoCloudEventProviderTests {
 
         XCTAssertEqual(waitForFetch(provider: provider, promoView: view), .contentAvailable)
         XCTAssertTrue(source.desiredKeys.contains("type"), "Local filtering requires the category in query metadata")
+        for field in ["startDate", "priority", "localDurationHours", "localDuration", "badge"] {
+            XCTAssertTrue(source.desiredKeys.contains(field), "Missing CloudKit metadata field \(field)")
+        }
     }
 
     func testEligibleRefreshedRecordRemainsAvailableWithOptionalCategoryFilter() throws {

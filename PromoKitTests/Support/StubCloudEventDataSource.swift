@@ -11,6 +11,7 @@ final class StubCloudEventDataSource: PromoCloudEventDataSource {
     var queryError: Error?
     var fetchRecord: CKRecord?
     var fetchError: Error?
+    var fetchResults: [CKRecord.ID: Result<CKRecord, Error>] = [:]
     private(set) var queryCallCount = 0
     private(set) var fetchCallCount = 0
     private(set) var lastQuery: CKQuery?
@@ -34,7 +35,11 @@ final class StubCloudEventDataSource: PromoCloudEventDataSource {
         fetchCallCount += 1
         lastFetchedRecordID = recordID
         callbackQueue.async {
-            completion(self.fetchRecord, self.fetchError)
+            switch self.fetchResults[recordID] {
+            case .success(let record): completion(record, nil)
+            case .failure(let error): completion(nil, error)
+            case nil: completion(self.fetchRecord, self.fetchError)
+            }
         }
     }
 }

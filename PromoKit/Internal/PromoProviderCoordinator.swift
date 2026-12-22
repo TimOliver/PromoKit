@@ -196,11 +196,12 @@ extension PromoProviderCoordinator {
             }
         }
 
-        // If the provider needs a loading indicator, show it now before the fetch starts.
+        // An attached slot can reopen after an empty result. Give it a
+        // placeholder immediately, even if the first provider is silent.
         let showsLoadingIndicator = provider.showsLoadingIndicatorDuringFetch ?? false
         guard isActiveFetch(for: queryingProvider, token: queryingProviderToken) else { return }
-        if showsLoadingIndicator {
-            promoView?.setIsLoading(true, animated: true)
+        if let promoView, showsLoadingIndicator || promoView.superview != nil {
+            promoView.setIsLoading(true, animated: promoView.animatesInitialLoadingState)
         }
 
         // Defer to avoid recursive fetch chains when providers complete synchronously.

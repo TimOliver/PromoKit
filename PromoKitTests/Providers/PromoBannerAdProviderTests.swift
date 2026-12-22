@@ -7,6 +7,17 @@ import GoogleMobileAds
 @MainActor
 final class PromoBannerAdProviderTests: XCTestCase {
 
+    func testDefaultPaddingInsetsBannerAndRoundsBackground() {
+        let promoView = PromoView(frame: .zero)
+        promoView.frame = CGRect(x: 0, y: 0, width: 336, height: 66)
+        promoView.currentProvider = PromoBannerAdProvider(adUnitID: "test-banner")
+        promoView.reloadContentView()
+        promoView.layoutIfNeeded()
+
+        XCTAssertEqual(promoView.contentView?.frame, CGRect(x: 8, y: 8, width: 320, height: 50))
+        XCTAssertEqual(promoView.backgroundView.layer.cornerRadius, 8)
+    }
+
     func testBannerProviderConfigurationAndReloadBuckets() {
         let provider = PromoBannerAdProvider(adUnitID: "test-banner")
 
@@ -63,7 +74,7 @@ final class PromoBannerAdProviderTests: XCTestCase {
         XCTAssertFalse(containerView.subviews[0].isHidden)
     }
 
-    func testBannerDelegateCallbacksResolveFetchResults() {
+    func testBannerDelegateCallbacksResolveFetchResults() throws {
         let promoView = PromoView(frame: CGRect(x: 0, y: 0, width: 320, height: 50))
 
         let successProvider = PromoBannerAdProvider(adUnitID: "test-banner")
@@ -72,7 +83,7 @@ final class PromoBannerAdProviderTests: XCTestCase {
             XCTAssertEqual(result, .contentAvailable)
             success.fulfill()
         }
-        successProvider.bannerViewDidReceiveAd(BannerView())
+        successProvider.bannerViewDidReceiveAd(try XCTUnwrap(successProvider.pendingBanner))
         wait(for: [success], timeout: 1.0)
 
         let failureProvider = PromoBannerAdProvider(adUnitID: "test-banner")
@@ -81,7 +92,7 @@ final class PromoBannerAdProviderTests: XCTestCase {
             XCTAssertEqual(result, .fetchRequestFailed)
             failure.fulfill()
         }
-        failureProvider.bannerView(BannerView(),
+        failureProvider.bannerView(try XCTUnwrap(failureProvider.pendingBanner),
                                    didFailToReceiveAdWithError: NSError(domain: "PromoKitTests", code: 1))
         wait(for: [failure], timeout: 1.0)
     }
@@ -125,14 +136,12 @@ final class PromoBannerAdProviderFixedSizeTests: XCTestCase {
 }
 
 extension PromoBannerAdProviderTests {
-    func testFailedBannerRefreshRestoresTheDisplayedBanner() throws {
+    func testFailedBannerRefreshKeepsTheDisplayedBannerVisible() throws {
         let provider = PromoBannerAdProvider(adUnitID: "test-banner")
         let promoView = PromoView(frame: CGRect(x: 0, y: 0, width: 320, height: 50))
         var results: [PromoProviderFetchContentResult] = []
         provider.fetchNewContent(for: promoView) { results.append($0) }
-        let banner = try XCTUnwrap(Mirror(reflecting: provider).children.first {
-            $0.label == "adView"
-        }?.value as? BannerView)
+        let banner = try XCTUnwrap(provider.pendingBanner)
         banner.delegate = nil
         provider.bannerViewDidReceiveAd(banner)
         let displayedContent = provider.contentView(for: promoView)
@@ -141,29 +150,52 @@ extension PromoBannerAdProviderTests {
         XCTAssertFalse(banner.isHidden)
 
         provider.fetchNewContent(for: promoView) {
-            XCTAssertFalse(banner.isHidden, "Failure observers must see the restored card")
+            XCTAssertFalse(banner.isHidden, "Failure observers must still see the original card")
             results.append($0)
         }
-        banner.delegate = nil
-        XCTAssertTrue(banner.isHidden)
-        provider.bannerView(banner, didFailToReceiveAdWithError: NSError(domain: "PromoKitTests", code: 1))
+        let pending = try XCTUnwrap(provider.pendingBanner)
+        XCTAssertFalse(pending === banner)
+        XCTAssertFalse(banner.isHidden)
+        XCTAssertTrue(banner.superview === displayedContent)
+        provider.bannerView(pending, didFailToReceiveAdWithError: NSError(domain: "PromoKitTests", code: 1))
 
         XCTAssertEqual(results, [.contentAvailable, .fetchRequestFailed])
         XCTAssertTrue(promoView.contentView === displayedContent)
         XCTAssertTrue(banner.superview === displayedContent)
-        XCTAssertFalse(banner.isHidden,
-                       "A failed refresh retains the previous container, so its banner must be made visible again")
+        XCTAssertFalse(banner.isHidden)
     }
 }
 
 extension PromoBannerAdProviderTests {
+    func testOnlyTheLatestRequestCanReplaceTheDisplayedBanner() throws {
+        let provider = PromoBannerAdProvider(adUnitID: "test-banner")
+        let view = PromoView(frame: CGRect(x: 0, y: 0, width: 336, height: 66))
+        let original = provider.contentView(for: view)
+        let visible = try XCTUnwrap(original.subviews.first as? BannerView)
+        provider.fetchNewContent(for: view) { _ in XCTFail("Superseded request completed") }
+        let stale = try XCTUnwrap(provider.pendingBanner)
+        var results: [PromoProviderFetchContentResult] = []
+        provider.fetchNewContent(for: view) { results.append($0) }
+        let replacement = try XCTUnwrap(provider.pendingBanner)
+        provider.bannerViewDidReceiveAd(stale)
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertTrue(provider.pendingBanner === replacement)
+        XCTAssertFalse(visible.isHidden)
+        provider.bannerViewDidReceiveAd(replacement)
+        XCTAssertEqual(results, [.contentAvailable])
+        XCTAssertTrue(visible.superview === original)
+        XCTAssertFalse(visible.isHidden)
+        let refreshed = provider.contentView(for: view)
+        XCTAssertTrue(replacement.superview === refreshed)
+        XCTAssertFalse(replacement.isHidden)
+        XCTAssertNil(provider.pendingBanner)
+    }
+
     func testInitialBannerFailureDoesNotRevealUnresolvedContent() throws {
         let provider = PromoBannerAdProvider(adUnitID: "test-banner")
         let view = PromoView(frame: CGRect(x: 0, y: 0, width: 320, height: 50))
         provider.fetchNewContent(for: view) { XCTAssertEqual($0, .fetchRequestFailed) }
-        let banner = try XCTUnwrap(Mirror(reflecting: provider).children.first {
-            $0.label == "adView"
-        }?.value as? BannerView)
+        let banner = try XCTUnwrap(provider.pendingBanner)
         banner.delegate = nil
 
         provider.bannerView(banner, didFailToReceiveAdWithError: NSError(domain: "PromoKitTests", code: 1))
@@ -187,9 +219,7 @@ extension PromoBannerAdProviderTests {
             provider.fetchNewContent(for: view) { _ in
                 XCTFail("An unfinished request must not deliver a result after teardown")
             }
-            retainedBanner = try XCTUnwrap(Mirror(reflecting: provider).children.first {
-                $0.label == "adView"
-            }?.value as? BannerView)
+            retainedBanner = try XCTUnwrap(provider.pendingBanner)
             XCTAssertTrue(retainedBanner?.delegate === provider)
         }
 

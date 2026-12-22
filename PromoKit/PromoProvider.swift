@@ -51,8 +51,8 @@ public protocol PromoProvider: AnyObject {
     /// Defaults to `false`.
     @objc optional var isOfflineCacheAvailable: Bool { get }
 
-    /// Whether the promo view shows a loading spinner during the fetch. Defaults to `false`.
-    /// This does not remove the previously displayed content.
+    /// Requests a spinner even for detached preloads. Attached empty slots
+    /// already show a placeholder. Displayed content always takes precedence.
     @objc optional var showsLoadingIndicatorDuringFetch: Bool { get }
 
     /// Whether size changes can trigger a reload, such as loading a different banner size.

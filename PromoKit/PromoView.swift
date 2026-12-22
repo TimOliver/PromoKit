@@ -120,8 +120,8 @@ public class PromoView: UIControl {
     private var appliedProviderBackgroundColor: UIColor?
 
     /// The padding used when the provider does not supply its own.
-    /// Initialized from the view's `layoutMargins`.
-    public var defaultContentPadding: UIEdgeInsets = .zero
+    /// Defaults to 8 points on each edge, independent of UIKit's layout margins.
+    public var defaultContentPadding = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
 
     /// The padding measured from the current content view's frame, or zero when no content view is installed.
     public var contentPadding: UIEdgeInsets {
@@ -183,9 +183,8 @@ public class PromoView: UIControl {
         PromoView.sharedBackgroundQueue
     }
 
-    /// Whether the first loading transition may animate when animation is requested.
-    /// Set to `false` to show the initial placeholder immediately. Later transitions
-    /// follow the `animated` argument passed to `setIsLoading`.
+    /// Whether the placeholder for an empty slot may animate in.
+    /// Set to `false` when the host animates the whole slot into view.
     @objc public var animatesInitialLoadingState: Bool = true
 
     /// Whether the loading spinner is shown. Assigning changes its visibility without animation.
@@ -218,6 +217,7 @@ public class PromoView: UIControl {
 
     /// A separate container view that is used to play an interactive animation when tapped.
     private let containerView = UIView()
+    private weak var outgoingSnapshot: UIView?
 
     public override var frame: CGRect {
         didSet { updateContainerSizeIfNeeded() }
@@ -299,9 +299,6 @@ public class PromoView: UIControl {
         // Allow close button to render outside bounds
         clipsToBounds = false
 
-        // Configure default values
-        self.defaultContentPadding = self.layoutMargins
-
         // Background view
         if #available(iOS 13.0, *) {
             backgroundView.backgroundColor = .secondarySystemBackground
@@ -359,14 +356,13 @@ public class PromoView: UIControl {
 
 extension PromoView {
 
-    /// Shows an initial placeholder when attached without selected content or an active fetch.
+    /// An empty slot needs a placeholder even if its fetch started before attachment.
     public override func didMoveToSuperview() {
         super.didMoveToSuperview()
         guard superview != nil else { return }
 
-        // Preserve content and loading state established before attachment.
-        if currentProvider == nil && !providerCoordinator.isFetching {
-            setIsLoading(true, animated: true)
+        if currentProvider == nil {
+            setIsLoading(true, animated: animatesInitialLoadingState)
         }
     }
 
@@ -509,8 +505,9 @@ extension PromoView {
         if let provider {
             reclaimCurrentContentView()
             displayNewProvider(provider)
-        } else { // Remove anything
-            reclaimCurrentContentView()
+        } else {
+            // A withdrawn card must not linger behind the next placeholder.
+            reclaimCurrentContentView(animated: false)
             updateCornerRadius()
         }
     }
@@ -558,12 +555,15 @@ extension PromoView {
     /// Removes and resets the current content view, optionally fading a snapshot while the view is pooled.
     private func reclaimCurrentContentView(animated: Bool = true) {
         if interactionProvider != nil { cancelTapInteraction() }
+        // A second change can withdraw the card before its crossfade ends.
+        outgoingSnapshot?.removeFromSuperview()
         guard let contentView else { return }
 
         // Animate a snapshot so the content view can be reused immediately.
         if animated, let snapshot = contentView.snapshotView(afterScreenUpdates: false) {
             snapshot.frame = contentView.frame
             containerView.addSubview(snapshot)
+            outgoingSnapshot = snapshot
             UIView.animate(withDuration: 0.25) {
                 snapshot.alpha = 0.0
             } completion: { _ in
@@ -589,8 +589,8 @@ extension PromoView {
 
     /// Asks the provider to configure a content view, adds it to the hierarchy, and animates it in.
     private func displayNewProvider(_ provider: PromoProvider) {
-        // If we were loading, hide the spinner view
-        setIsLoading(false, animated: true)
+        // Remove the spinner before the new content begins fading in.
+        setIsLoading(false)
 
         // Fetch a new view from the provider
         self.contentView = provider.contentView(for: self)
@@ -624,11 +624,12 @@ extension PromoView {
     /// The height the promo view needs to exceed before it'll swap to the large spinner
     static private let largeSpinnerRequiredHeight = 100.0
 
-    /// Shows or hides the loading spinner without removing the current content view.
+    /// Shows a placeholder only while the slot is empty. Refreshes keep the card interactive.
     /// - Parameters:
     ///   - isLoading: Whether the spinner should be visible or not.
     ///   - animated: Whether the loading animation is animated or not.
     public func setIsLoading(_ isLoading: Bool, animated: Bool = false) {
+        guard !isLoading || contentView == nil else { return }
         guard isLoading != _isLoading else { return }
 
         let shouldAnimate = animated && (!isLoading || hasPresentedLoadingState || animatesInitialLoadingState)
@@ -639,7 +640,7 @@ extension PromoView {
         if isLoading {
             if spinnerView == nil {
                 spinnerView = UIActivityIndicatorView(style: .medium)
-                insertSubview(spinnerView!, aboveSubview: backgroundView)
+                insertSubview(spinnerView!, aboveSubview: containerView)
             }
             spinnerView?.startAnimating()
         }
@@ -658,7 +659,9 @@ extension PromoView {
             spinnerView.alpha = isLoading ? 1.0 : 0.0
         }
 
-        let completionBlock: ((Bool) -> Void) = { _ in
+        let completionBlock: ((Bool) -> Void) = { [weak self] finished in
+            guard finished, self?.isLoading == isLoading else { return }
+            if !isLoading { spinnerView.stopAnimating() }
             spinnerView.isHidden = !isLoading
         }
 
@@ -672,9 +675,11 @@ extension PromoView {
 
         // If not animated, call these blocks right away
         if !shouldAnimate {
-            scalingAnimationBlock()
-            crossFadeAnimationBlock()
-            completionBlock(true)
+            UIView.performWithoutAnimation {
+                scalingAnimationBlock()
+                crossFadeAnimationBlock()
+                completionBlock(true)
+            }
             return
         }
 

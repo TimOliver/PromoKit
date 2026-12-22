@@ -23,10 +23,11 @@
 import Foundation
 import CloudKit
 import CryptoKit
+import ImageIO
 import UIKit
 
 /// Displays an eligible announcement from the app's public CloudKit database.
-/// Prefers the nearest expiration date, with newer records breaking ties.
+/// Prefers higher priorities, then the nearest expiration date, then newer records.
 ///
 /// This provider expects a specific record type to be configured inside this app's CloudKit instance.
 /// The record's parameters are:
@@ -35,19 +36,24 @@ import UIKit
 ///         PromoEvent       (String) - Default record type, configurable for separate event streams.
 /// Schema:
 ///         recordName       (Ref)    - (Queryable) CloudKit metadata identifying the record.
-///         createdTimestamp (Date)   - (Sortable) CloudKit metadata creation date.
-///         title            (String) - The main title shown at the top in bold text.
+///         title            (String) - Required, nonblank title shown at the top in bold text.
 ///         subtitle         (String) - Smaller text below the heading. (Optional)
 ///         thumbnail        (Asset)  - An image that may be shown alongside the heading and byline. (Optional)
+///         badge            (String) - Use `live` for a LIVE badge on the thumbnail. Other values are ignored. (Optional)
 ///         url              (String) - Destination opened when the user taps the view. (Optional)
-///         type             (String) - (Queryable) Event category, such as "app-update" or "ad".
-///         expirationDate   (Date)   - Date after which the event is hidden. (Optional)
-///         localDuration    (Int)    - Hours of eligibility from the first local query that considers it. (Optional)
+///         type             (String) - Must be queryable when filtering by event category. (Optional)
+///         startDate        (Date)   - Earliest eligible time, inclusive. (Optional)
+///         expirationDate   (Date)   - (Sortable) Event is hidden at this time. (Optional)
+///         priority         (Int64)  - Higher values win. Defaults to zero. (Optional)
+///         localDurationHours (Int64) - Positive hours from first display on this device. (Optional)
+///         localDuration    (Int64)  - Legacy positive hours from first eligible query. (Optional)
 ///         maxVersion       (String) - Highest eligible app version, inclusive. (Optional)
 ///         minVersion       (String) - Lowest eligible app version, inclusive. (Optional)
 ///
-/// Events without an expiration date remain eligible at lower priority than expiring events.
-/// Expiration and version constraints are checked locally.
+/// At equal priority, expiring events take precedence over events without an expiration date.
+/// Scheduling and audience filters run locally. A positive `localDurationHours` overrides
+/// `localDuration` and uses a separate first-display date. Older clients only read `localDuration`.
+/// The earliest of the server and local deadlines always applies.
 ///
 
 @objc(PMKPromoCloudEventProvider)
@@ -62,8 +68,12 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
         static let type = "type"
         static let minVersion = "minVersion"
         static let maxVersion = "maxVersion"
+        static let priority = "priority"
+        static let startDate = "startDate"
+        static let localDurationHours = "localDurationHours"
         static let localDuration = "localDuration"
         static let thumbnail = "thumbnail"
+        static let badge = "badge"
         static let expirationDate = "expirationDate"
     }
 
@@ -95,10 +105,17 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
     // Replaced on each fetch to invalidate callbacks from previous requests.
     private var fetchToken: UUID?
 
-    // The CloudKit record selected for display after a successful query
-    private var record: CKRecord?
-    private var resolvedRecordName: String?
-    private var displayedRecordName: String?
+    // Keep the visible notice separate from its replacement until the host swaps views.
+    private struct Notice {
+        let record: CKRecord
+        let expirationDate: Date?
+    }
+    private var candidates: [(record: CKRecord, fetched: Bool)] = []
+    private var pendingStartDate: Date?
+    private var nextStartDate: Date?
+    private var allowedEventTypes: Set<String>?
+    private var resolvedNotice: Notice?
+    private var displayedNotice: Notice?
     private var displayedURL: URL?
 
     // The decoded thumbnail image for the current record, loaded from cache or downloaded
@@ -113,10 +130,34 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
         stateQueue.sync { hiddenRecordNamesStorage = Set(recordNames) }
     }
 
+    /// Optionally restrict notices to these exact, case-sensitive types on the next fetch.
+    /// Nil accepts all types, an empty list accepts none. With a list, untyped and
+    /// unknown records are excluded. The existing server-side category filter still applies.
+    @objc public func setAllowedEventTypes(_ eventTypes: [String]?) {
+        stateQueue.sync { allowedEventTypes = eventTypes.map { Set($0) } }
+    }
+
+    /// Earliest future start for an otherwise eligible notice in the last completed fetch,
+    /// including when there is no current notice. Hosts can reload the slot at this time.
+    @objc public var nextEligibleStartDate: Date? {
+        stateQueue.sync { nextStartDate }
+    }
+
     /// The displayed notice's identity, preserved while a replacement loads.
     /// Before the first display, returns the first fully resolved notice's identity.
     @objc public var currentRecordName: String? {
-        stateQueue.sync { displayedRecordName ?? resolvedRecordName }
+        stateQueue.sync { (displayedNotice ?? resolvedNotice)?.record.recordID.recordName }
+    }
+
+    /// The event type of `currentRecordName`, or nil for an untyped notice.
+    @objc public var currentEventType: String? {
+        stateQueue.sync { (displayedNotice ?? resolvedNotice)?.record[Constants.type] as? String }
+    }
+
+    /// The earlier of the server and local deadlines for `currentRecordName`.
+    /// Returns nil for a notice without a time limit or when there is no notice.
+    @objc public var currentRecordExpirationDate: Date? {
+        stateQueue.sync { (displayedNotice ?? resolvedNotice)?.expirationDate }
     }
 
     // MARK: - Init
@@ -152,8 +193,9 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
                                 with resultHandler: @escaping PromoProviderContentFetchHandler) {
         stateQueue.sync {
             self.resultHandler = resultHandler
-            record = nil
-            resolvedRecordName = nil
+            candidates.removeAll()
+            pendingStartDate = nil
+            resolvedNotice = nil
             thumbnail = nil
             fetchToken = UUID()
             fetchLatestEventRecordID()
@@ -162,21 +204,25 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
 
     public func contentView(for promoView: PromoView) -> PromoContentView {
         let (record, thumbnail, url): (CKRecord?, UIImage?, URL?) = stateQueue.sync {
-            displayedRecordName = self.record?.recordID.recordName
-            if let urlString = self.record?[Constants.url] as? String,
+            displayedNotice = resolvedNotice.map { notice in
+                Notice(record: notice.record, expirationDate: expirationDate(for: notice.record, at: Date(), displaying: true))
+            }
+            let record = displayedNotice?.record
+            if let urlString = record?[Constants.url] as? String,
                let url = URL(string: urlString), url.scheme != nil {
                 displayedURL = url
             } else {
                 displayedURL = nil
             }
-            return (self.record, self.thumbnail, displayedURL)
+            return (record, self.thumbnail, displayedURL)
         }
         let contentView = promoView.dequeueContentView(for: PromoTableListContentView.self)
         contentView.preferredSize = maximumSize
 
         if let heading = record?[Constants.title] as? String {
             let byline = record?[Constants.subtitle] as? String
-            contentView.configure(title: heading, detailText: byline, footnote: url?.host, image: thumbnail)
+            let badge = (record?[Constants.badge] as? String).flatMap(PromoTableListContentView.Badge.init(rawValue:))
+            contentView.configure(title: heading, detailText: byline, footnote: url?.host, image: thumbnail, badge: badge)
         }
         return contentView
     }
@@ -194,7 +240,7 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
 
     // MARK: - Private
 
-    /// Performs a CloudKit query to find the most recently expiring valid event record.
+    /// Performs a CloudKit query to find the highest-ranked eligible event.
     /// Fetches only the lightweight metadata fields needed for eligibility checking.
     private func fetchLatestEventRecordID() {
         // Capture the token for this fetch so callbacks from a previous fetch are ignored
@@ -211,7 +257,9 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
         dataSource.performQuery(query, desiredKeys: desiredKeys()) { [weak self] record in
             self?.stateQueue.async { [weak self] in
                 guard let self, self.fetchToken == token else { return }
-                self.didFetchRecordForQuery(record)
+                if self.eligibleNotice(for: record) != nil {
+                    self.candidates.append((record, false))
+                }
             }
         } completion: { [weak self] error in
             self?.stateQueue.async { [weak self] in
@@ -221,63 +269,55 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
         }
     }
 
-    /// Called when the CloudKit query has successfully fetched a record
-    /// - Parameter record: The record that was fetched
-    private func didFetchRecordForQuery(_ record: CKRecord) {
-        guard isRecordEligibleForDisplay(record) else { return }
-        guard isRecordWithinLocalDuration(record) else { return }
-        guard Self.isRecordPreferred(record, over: self.record) else { return }
-        self.record = record
-    }
-
-    /// Examines the provided record to see if it's still valid to display
-    /// - Parameter record: The record to display
-    /// - Returns: Whether the object is eligible or not
-    private func isRecordEligibleForDisplay(_ record: CKRecord) -> Bool {
-        guard isRecordUnexpired(record) else { return false }
-
-        // Exclude notices currently hidden by the host.
-        guard !hiddenRecordNamesStorage.contains(record.recordID.recordName) else { return false }
-
-        guard isCurrentAppVersionEligible(for: record) else { return false }
+    /// Apply the same checks to the lightweight query result and the full record.
+    private func eligibleNotice(for record: CKRecord) -> Notice? {
+        guard let title = record[Constants.title] as? String,
+              !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !hiddenRecordNamesStorage.contains(record.recordID.recordName),
+              isCurrentAppVersionEligible(for: record) else { return nil }
 
         if let eventType, !eventType.isEmpty {
             // CloudKit's equality comparisons for strings are case-insensitive.
             guard let recordType = record[Constants.type] as? String,
-                  recordType.caseInsensitiveCompare(eventType) == .orderedSame else { return false }
+                  recordType.caseInsensitiveCompare(eventType) == .orderedSame else { return nil }
         }
-        return true
+        if let allowedEventTypes {
+            guard let type = record[Constants.type] as? String, allowedEventTypes.contains(type) else { return nil }
+        }
+
+        let now = Date()
+        let start = record[Constants.startDate] as? Date
+        let expiration = expirationDate(for: record, at: now, displaying: false)
+        if let expiration, expiration <= max(start ?? now, now) { return nil }
+        if let start, start > now {
+            pendingStartDate = min(pendingStartDate ?? start, start)
+            return nil
+        }
+        return Notice(record: record, expirationDate: expiration)
     }
 
-    private func isRecordWithinLocalDuration(_ record: CKRecord) -> Bool {
-        // A missing or nonpositive duration imposes no local time limit.
-        guard let localDuration = record[Constants.localDuration] as? Int, localDuration > 0 else {
-            return true
+    /// An old query timestamp must never shorten a first-display window. Reading a
+    /// previously started window is safe during ranking, even for scheduled events.
+    private func expirationDate(for record: CKRecord, at now: Date, displaying: Bool) -> Date? {
+        let serverEnd = record[Constants.expirationDate] as? Date
+        let displayHours = record[Constants.localDurationHours] as? Int64 ?? 0
+        let hours = displayHours > 0 ? displayHours : (record[Constants.localDuration] as? Int64 ?? 0)
+        guard hours > 0 else { return serverEnd }
+
+        let key = cacheKey(for: record.recordID) + (displayHours > 0 ? ".firstDisplay" : "")
+        let anchor: Date
+        if let cached = cache.date(forKey: key, fromObject: self) {
+            anchor = cached
+        } else {
+            guard displaying || displayHours <= 0,
+                  (record[Constants.startDate] as? Date ?? now) <= now,
+                  serverEnd.map({ $0 > now }) ?? true else { return serverEnd }
+            cache.setDate(now, forKey: key, fromObject: self)
+            anchor = now
         }
-
-        let key = cacheKey(for: record.recordID)
-
-        // Check if we've gone past the local display period for this record
-        var firstAccessDate = cache.date(forKey: key, fromObject: self)
-        if firstAccessDate == nil {
-            firstAccessDate = Date()
-            cache.setDate(firstAccessDate, forKey: key, fromObject: self)
-        }
-
-        guard let firstAccessDate else { return true }
-
-        // Compare the current date to the adjusted expiry date
-        let referenceDate = Date().timeIntervalSinceReferenceDate
-        let localExpirationReferenceDate = firstAccessDate
-            .addingTimeInterval(TimeInterval(localDuration * 60 * 60))
-            .timeIntervalSinceReferenceDate
-
-        return referenceDate < localExpirationReferenceDate
-    }
-
-    private func isRecordUnexpired(_ record: CKRecord) -> Bool {
-        guard let expirationDate = record[Constants.expirationDate] as? Date else { return true }
-        return expirationDate > Date()
+        // Convert before multiplying so even Int64.max hours cannot overflow.
+        let localEnd = anchor.addingTimeInterval(TimeInterval(hours) * 3_600)
+        return min(serverEnd ?? localEnd, localEnd)
     }
 
     /// Returns whether the current app version satisfies the min/max version constraints stored in the record.
@@ -329,9 +369,11 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
             result = .fetchRequestFailed
         }
 
-        // Fetch the selected record's full data and revalidate it before display.
-        if let record = self.record {
-            prepareRecordForDisplay(record, token: token)
+        // Keep alternatives in priority order across all query pages, best last
+        // so that a withdrawn notice can be skipped in constant time.
+        if !candidates.isEmpty {
+            candidates.sort { Self.isRecordPreferred($1.record, over: $0.record) }
+            prepareNextRecordForDisplay(token: token)
             return
         }
 
@@ -340,66 +382,92 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
         handleResult(result)
     }
 
-    /// Before displaying the record, fetch the full record so the latest thumbnail state is always reflected.
-    /// - Parameters:
-    ///   - record: The record to display.
-    ///   - token: The fetch token captured at query start, used to detect stale completions.
-    private func prepareRecordForDisplay(_ record: CKRecord, token: UUID?) {
-        // Re-fetch the selected record so thumbnail changes on the server are reflected locally.
-        dataSource.fetchRecord(withID: record.recordID) { [weak self] record, error in
+    /// Only request assets for the best remaining candidate.
+    private func prepareNextRecordForDisplay(token: UUID?) {
+        guard let candidate = candidates.popLast() else {
+            handleResult(.noContentAvailable)
+            return
+        }
+        if candidate.fetched {
+            if let notice = eligibleNotice(for: candidate.record) {
+                resolve(notice, cacheThumbnail: true)
+            } else {
+                prepareNextRecordForDisplay(token: token)
+            }
+            return
+        }
+        dataSource.fetchRecord(withID: candidate.record.recordID) { [weak self] record, error in
             self?.stateQueue.async { [weak self] in
                 guard let self, self.fetchToken == token else { return }
 
-                // A deleted record cannot use the stale query snapshot as a fallback.
-                if let cloudError = error as? CKError, cloudError.code == .unknownItem {
-                    self.record = nil
-                    self.handleResult(.noContentAvailable)
-                    return
-                }
-
+                // A transient failure can use the query snapshot. A deletion or
+                // changed eligibility must yield to another notice instead.
                 let fetchedRecord = error == nil ? record : nil
-                guard let displayRecord = fetchedRecord ?? self.record,
-                      self.isRecordEligibleForDisplay(displayRecord) else {
-                    self.record = nil
-                    self.handleResult(.noContentAvailable)
+                guard (error as? CKError)?.code != .unknownItem,
+                      let notice = self.eligibleNotice(for: fetchedRecord ?? candidate.record) else {
+                    self.prepareNextRecordForDisplay(token: token)
                     return
                 }
 
-                self.record = displayRecord
-                if fetchedRecord != nil {
-                    self.saveThumbnailToCache(record: displayRecord)
+                // Priority or expiry may have changed between the query and full fetch.
+                // Retain a demoted record in case its replacement was withdrawn.
+                if let fetchedRecord, let next = self.candidates.last,
+                   Self.isRecordPreferred(next.record, over: fetchedRecord) {
+                    self.candidates.append((fetchedRecord, true))
+                    self.candidates.sort { Self.isRecordPreferred($1.record, over: $0.record) }
+                    self.prepareNextRecordForDisplay(token: token)
+                    return
                 }
-                self.loadThumbnailFromCache(record: displayRecord)
-                self.handleResult(.contentAvailable)
+                self.resolve(notice, cacheThumbnail: fetchedRecord != nil)
             }
         }
     }
 
-    /// Saves the downloaded thumbnail without discarding a cached image if the replacement fails.
-    /// A record without a thumbnail explicitly removes its cached asset.
-    private func saveThumbnailToCache(record: CKRecord) {
-        let cacheURL = cache.fileURL(forKey: cacheKey(for: record.recordID), fromObject: self)
-        let thumbnailAsset = record[Constants.thumbnail] as? CKAsset
-        let thumbnailURL = thumbnailAsset?.fileURL
-        Self.replaceCachedFile(at: cacheURL, with: thumbnailURL)
+    private func resolve(_ notice: Notice, cacheThumbnail: Bool) {
+        resolvedNotice = notice
+        thumbnail = thumbnailImage(for: notice.record, fetchedFullRecord: cacheThumbnail)
+        handleResult(.contentAvailable)
     }
 
-    /// Loads the thumbnail from the cache.
-    /// - Returns: Returns false if no cached thumbnail was found
-    @discardableResult private func loadThumbnailFromCache(record: CKRecord) -> Bool {
-        // Check to see if we have a cached thumbnail for this record
-        let fileURL = cache.fileURL(forKey: cacheKey(for: record.recordID), fromObject: self)
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            self.thumbnail = UIImage(contentsOfFile: fileURL.path)
+    private func thumbnailImage(for record: CKRecord, fetchedFullRecord: Bool) -> UIImage? {
+        let cacheURL = cache.fileURL(forKey: cacheKey(for: record.recordID), fromObject: self)
+        if fetchedFullRecord {
+            // Only an absent field on a full record confirms removal. Never redisplay
+            // the old image on this fetch, even if deleting the cache file failed.
+            guard let value = record[Constants.thumbnail] else {
+                Self.replaceCachedFile(at: cacheURL, with: nil)
+                return nil
+            }
+            // An asset without a staged file is unavailable. Keep the previous image.
+            if let sourceURL = (value as? CKAsset)?.fileURL {
+                Self.replaceCachedFile(at: cacheURL, with: sourceURL, validating: Self.isValidThumbnail)
+            }
         }
-        return self.thumbnail != nil
+        return UIImage(contentsOfFile: cacheURL.path)
+    }
+
+    /// Reject truncated headers and readable non-images before replacing the last
+    /// good copy. Force a small decode of the image itself, ignoring embedded previews.
+    private static func isValidThumbnail(_ data: Data) -> Bool {
+        guard !data.isEmpty, let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete else {
+            return false
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 64,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) != nil
+            && CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
     }
 
     /// Calls the result handler on the main thread
     /// - Parameter result: The final content discovery result
     private func handleResult(_ result: PromoProviderFetchContentResult) {
         guard let handler = resultHandler else { return }
-        resolvedRecordName = result == .contentAvailable ? record?.recordID.recordName : nil
+        nextStartDate = pendingStartDate
+        candidates.removeAll()
         resultHandler = nil
         DispatchQueue.main.async {
             handler(result)
@@ -412,9 +480,13 @@ public class PromoCloudEventProvider: NSObject, PromoProvider {
         return ["recordName",
                 Constants.title,
                 Constants.subtitle,
+                Constants.badge,
                 Constants.url,
                 Constants.type,
+                Constants.startDate,
+                Constants.priority,
                 Constants.expirationDate,
+                Constants.localDurationHours,
                 Constants.localDuration,
                 Constants.minVersion,
                 Constants.maxVersion]
@@ -444,6 +516,10 @@ extension PromoCloudEventProvider {
     static func isRecordPreferred(_ record: CKRecord, over currentRecord: CKRecord?) -> Bool {
         guard let currentRecord else { return true }
 
+        let priority = record[Constants.priority] as? Int64 ?? 0
+        let currentPriority = currentRecord[Constants.priority] as? Int64 ?? 0
+        if priority != currentPriority { return priority > currentPriority }
+
         let recordExpirationDate = record[Constants.expirationDate] as? Date
         let currentExpirationDate = currentRecord[Constants.expirationDate] as? Date
         switch (recordExpirationDate, currentExpirationDate) {
@@ -468,7 +544,8 @@ extension PromoCloudEventProvider {
         return record.recordID.recordName < currentRecord.recordID.recordName
     }
 
-    static func replaceCachedFile(at cacheURL: URL, with sourceURL: URL?) {
+    static func replaceCachedFile(at cacheURL: URL, with sourceURL: URL?,
+                                  validating isValid: (Data) -> Bool = { _ in true }) {
         let fileManager = FileManager.default
         guard let sourceURL else {
             try? fileManager.removeItem(at: cacheURL)
@@ -478,6 +555,7 @@ extension PromoCloudEventProvider {
 
         do {
             let data = try Data(contentsOf: sourceURL)
+            guard isValid(data) else { return }
             try data.write(to: cacheURL, options: .atomic)
             try? fileManager.removeItem(at: sourceURL)
         } catch {

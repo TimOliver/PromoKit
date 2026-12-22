@@ -49,10 +49,11 @@ public class PromoBannerAdProvider: NSObject, PromoProvider {
     /// The Google ad identifier for this banner
     private let adUnitID: String
 
-    /// The Google banner view, created once and reused across fetches
-    private let adView = BannerView()
+    // Google can replace a creative before the success callback. Load into
+    // a separate banner so the current one stays visible and tappable.
+    private lazy var adView = BannerView()
+    private(set) var pendingBanner: BannerView?
     private var hostingPadding = UIEdgeInsets.zero
-    private weak var promoView: PromoView?
 
     // Completed by the banner view's load delegate.
     private var resultHandler: PromoProviderContentFetchHandler?
@@ -81,17 +82,17 @@ public class PromoBannerAdProvider: NSObject, PromoProvider {
 
     public func fetchNewContent(for promoView: PromoView,
                                 with resultHandler: @escaping ((PromoProviderFetchContentResult) -> Void)) {
-        self.promoView = promoView
+        pendingBanner?.delegate = nil
+        let banner = BannerView()
+        pendingBanner = banner
         self.resultHandler = resultHandler
-        // AdMob updates the creative before its success callback. Hide it until
-        // contentView(for:) places it in the container that PromoView fades in.
-        adView.isHidden = true
-        adView.adUnitID = adUnitID
-        adView.delegate = self
-        adView.rootViewController = promoView.rootViewController
+        banner.isHidden = true
+        banner.adUnitID = adUnitID
+        banner.delegate = self
+        banner.rootViewController = promoView.rootViewController
         hostingPadding = promoView.defaultContentPadding
-        adView.adSize = bannerSizeFor(promoSize: promoView.bounds.inset(by: hostingPadding).size)
-        adView.load(Request())
+        banner.adSize = bannerSizeFor(promoSize: promoView.bounds.inset(by: hostingPadding).size)
+        banner.load(Request())
     }
 
     public func preferredContentSize(fittingSize: CGSize, for promoView: PromoView) -> CGSize {
@@ -111,18 +112,16 @@ public class PromoBannerAdProvider: NSObject, PromoProvider {
     }
 
     /// Clears the pending handler before invoking it, allowing reentrant fetches.
-    private func didReceiveResult(_ result: Result<Void, Error>) {
-        guard let handler = resultHandler else { return }
+    private func didReceiveResult(_ result: Result<Void, Error>, from banner: BannerView) {
+        guard banner === pendingBanner, let handler = resultHandler else { return }
+        banner.delegate = nil
+        pendingBanner = nil
         resultHandler = nil
         switch result {
-        case .success: handler(.contentAvailable)
+        case .success:
+            adView = banner
+            handler(.contentAvailable)
         case .failure(let error):
-            // A failed ordinary refresh keeps its existing card. Restore only
-            // the banner still hosted by that card, before notifying the host.
-            if let promoView, promoView.currentProvider === self,
-               let contentView = promoView.contentView, adView.superview === contentView {
-                adView.isHidden = false
-            }
             // Preserve the underlying cause in logs before returning the generic failure.
             NSLog("[PromoKit] Banner ad failed to load (unit %@): %@",
                   adUnitID, error.localizedDescription)
@@ -144,10 +143,10 @@ public class PromoBannerAdProvider: NSObject, PromoProvider {
 extension PromoBannerAdProvider: BannerViewDelegate {
 
     public func bannerViewDidReceiveAd(_ bannerView: BannerView) {
-        didReceiveResult(.success(()))
+        didReceiveResult(.success(()), from: bannerView)
     }
 
     public func bannerView(_ bannerView: BannerView, didFailToReceiveAdWithError error: Error) {
-        didReceiveResult(.failure(error))
+        didReceiveResult(.failure(error), from: bannerView)
     }
 }
